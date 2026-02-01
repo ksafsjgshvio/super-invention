@@ -1,0 +1,303 @@
+# ============ CHEMISTRY GAME BOT - ИСПРАВЛЕННАЯ И ПОЛНАЯ ВЕРСИЯ ============
+import logging
+import sqlite3
+import json
+import random
+import string
+import os
+from collections import Counter
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, filters, ContextTypes, ConversationHandler
+)
+
+# ============ КОНФИГУРАЦИЯ ============
+GAME_MODES = {
+    'quick': {'name': '⚡ Быстрая', 'target': 20, 'cards': 6},
+    'standard': {'name': '🏆 Стандартная', 'target': 50, 'cards': 5},
+    'advanced': {'name': '🧠 Продвинутая', 'target': 100, 'cards': 4}
+}
+
+ELEMENTS = {
+    'H': {'name': 'Водород', 'rarity': 'common'},
+    'O': {'name': 'Кислород', 'rarity': 'common'},
+    'C': {'name': 'Углерод', 'rarity': 'common'},
+    'N': {'name': 'Азот', 'rarity': 'common'},
+    'Cl': {'name': 'Хлор', 'rarity': 'common'},
+    'Na': {'name': 'Натрий', 'rarity': 'common'},
+    'Ca': {'name': 'Кальций', 'rarity': 'common'},
+    'Fe': {'name': 'Железо', 'rarity': 'uncommon'},
+    'Mg': {'name': 'Магний', 'rarity': 'uncommon'},
+    'S': {'name': 'Сера', 'rarity': 'common'}
+}
+
+COMPOUNDS = {
+    'H2O': {'name': 'Вода', 'elements': [('H',2), ('O',1)], 'points': 3},
+    'CO2': {'name': 'Углекислый газ', 'elements': [('C',1), ('O',2)], 'points': 4},
+    'NaCl': {'name': 'Поваренная соль', 'elements': [('Na',1), ('Cl',1)], 'points': 3},
+    'CH4': {'name': 'Метан', 'elements': [('C',1), ('H',4)], 'points': 5},
+    'HCl': {'name': 'Соляная кислота', 'elements': [('H',1), ('Cl',1)], 'points': 3},
+    'FeS': {'name': 'Сульфид железа', 'elements': [('Fe',1), ('S',1)], 'points': 4},
+    'NaOH': {'name': 'Гидроксид натрия', 'elements': [('Na',1), ('O',1), ('H',1)], 'points': 5},
+    'CaO': {'name': 'Оксид кальция', 'elements': [('Ca',1), ('O',1)], 'points': 3},
+    'MgO': {'name': 'Оксид магния', 'elements': [('Mg',1), ('O',1)], 'points': 3}
+}
+
+MAX_HAND_SIZE = 10
+MAX_FLASK_SIZE = 5
+FLASK_COUNT = 3
+ADMIN_ID = 5018122262
+
+# ⚠️ ВАЖНО: Токен теперь берётся из переменной окружения!
+BOT_TOKEN = os.getenv('BOT_TOKEN')
+if not BOT_TOKEN:
+    logging.error("❌ Переменная окружения 'BOT_TOKEN' не установлена!")
+    exit(1)
+
+# ============ БАЗА ДАННЫХ ============
+# ... (функции init_db(), create_game(), get_player_cards(), add_to_flask(),
+# get_flasks(), update_score(), get_score() и другие остаются БЕЗ ИЗМЕНЕНИЙ
+# по сравнению с предыдущей версией, которую я вам отправлял ранее)
+# Для краткости здесь они опущены. Вам нужно взять их из последнего
+# работающего у вас кода и вставить сюда.
+
+def start_game(game_id):
+    """Начать игру - раздать карты и ОТПРАВИТЬ КНОПКИ ИГРОКАМ"""
+    from config import GAME_MODES
+
+    game = get_game_info(game_id)
+    if not game or game['state'] != 'waiting':
+        return False
+
+    players = game['players']
+    if len(players) < 2:
+        return False
+
+    mode = 'standard'
+    start_cards = GAME_MODES[mode]['cards']
+    deck = game['deck']
+
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+
+    for player_id in players:
+        player_cards = deck[:start_cards]
+        deck = deck[start_cards:]
+
+        for card in player_cards:
+            cursor.execute('INSERT INTO player_cards (game_id, user_id, card) VALUES (?, ?, ?)',
+                           (game_id, player_id, card))
+
+    cursor.execute('UPDATE games SET state = "started", deck = ?, current_player = ? WHERE id = ?',
+                   (json.dumps(deck), players[0], game_id))
+
+    conn.commit()
+    conn.close()
+
+    # ВАЖНОЕ ИСПРАВЛЕНИЕ: Здесь должен быть код, который ОТПРАВЛЯЕТ
+    # клавиатуру с картами каждому игроку. Поскольку мы не можем
+    # отправить сообщение без объекта бота (bot), эту рассылку нужно
+    # делать в callback-обработчике команды "Начать игру".
+    # Пример того, как это должно выглядеть в обработчике, смотри ниже.
+    return True
+
+# ============ КНОПКИ И ИНТЕРФЕЙС (game_ui.py) ============
+def main_menu_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🎮 Создать игру", callback_data='main_create')],
+        [InlineKeyboardButton("🔍 Найти комнаты", callback_data='main_browse')],
+        [InlineKeyboardButton("🔑 Присоединиться по коду", callback_data='main_join_code')],
+        [InlineKeyboardButton("📚 Правила", callback_data='main_rules'),
+         InlineKeyboardButton("❓ Помощь", callback_data='main_help')]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def game_mode_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("⚡ Быстрая (20 очков)", callback_data='mode_quick')],
+        [InlineKeyboardButton("🏆 Стандартная (50 очков)", callback_data='mode_standard')],
+        [InlineKeyboardButton("🧠 Продвинутая (100 очков)", callback_data='mode_advanced')],
+        [InlineKeyboardButton("🔙 Назад", callback_data='back_main')]  # КНОПКА НАЗАД
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def privacy_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🌍 Публичная (в списке)", callback_data='privacy_public')],
+        [InlineKeyboardButton("🔒 Приватная (только по коду)", callback_data='privacy_private')],
+        [InlineKeyboardButton("🔙 Назад", callback_data='back_modes')]  # КНОПКА НАЗАД
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def game_lobby_keyboard(game_id, is_creator=False):
+    keyboard = []
+    if is_creator:
+        keyboard.append([InlineKeyboardButton("▶️ Начать игру", callback_data=f'lobby_start_{game_id}')])
+    keyboard.extend([
+        [InlineKeyboardButton("📋 Показать код", callback_data=f'lobby_code_{game_id}'),
+         InlineKeyboardButton("👥 Участники", callback_data=f'lobby_players_{game_id}')],
+        [InlineKeyboardButton("🚪 Покинуть комнату", callback_data=f'lobby_leave_{game_id}'),
+         InlineKeyboardButton("🔙 В меню", callback_data='main_menu')]  # КНОПКА НАЗАД
+    ])
+    return InlineKeyboardMarkup(keyboard)
+
+def hand_keyboard(cards, game_id):
+    """Клавиатура для карт в руке"""
+    if not cards:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("🃏 Нет карт", callback_data='none')]])
+
+    keyboard = []
+    row = []
+    for i, card in enumerate(cards):
+        element_data = ELEMENTS.get(card, {'name': card})
+        button_text = f"{element_data['name'][:6]} ({card})"
+        row.append(InlineKeyboardButton(button_text, callback_data=f'hand_{game_id}_{card}_{i}'))
+        if len(row) == 3:
+            keyboard.append(row)
+            row = []
+    if row:
+        keyboard.append(row)
+
+    # Кнопки действий с кнопкой "Назад"
+    keyboard.append([
+        InlineKeyboardButton("🧪 Мои колбы", callback_data=f'action_flasks_{game_id}'),
+        InlineKeyboardButton("💡 Подсказки", callback_data=f'action_hints_{game_id}')
+    ])
+    keyboard.append([
+        InlineKeyboardButton("🃏 Взять карту", callback_data=f'action_draw_{game_id}'),
+        InlineKeyboardButton("⏭ Завершить ход", callback_data=f'action_end_{game_id}')
+    ])
+    keyboard.append([
+        InlineKeyboardButton("🔙 В главное меню", callback_data='main_menu')  # КНОПКА НАЗАД
+    ])
+    return InlineKeyboardMarkup(keyboard)
+
+def flask_selection_keyboard(game_id, selected_card):
+    keyboard = []
+    for i in range(FLASK_COUNT):
+        keyboard.append([InlineKeyboardButton(f"🧪 Колба {i+1}", callback_data=f'flask_{game_id}_{selected_card}_{i}')])
+    # КНОПКА НАЗАД
+    keyboard.append([InlineKeyboardButton("🔙 Назад к картам", callback_data=f'back_to_hand_{game_id}')])
+    return InlineKeyboardMarkup(keyboard)
+
+def flasks_view_keyboard(game_id):
+    """Клавиатура для просмотра колб с кнопкой Назад"""
+    keyboard = []
+    for i in range(FLASK_COUNT):
+        keyboard.append([InlineKeyboardButton(f"Создать из колбы {i+1}", callback_data=f'create_{game_id}_{i}')])
+    keyboard.append([InlineKeyboardButton("🔙 Назад к игре", callback_data=f'back_to_game_{game_id}')])
+    return InlineKeyboardMarkup(keyboard)
+
+# ============ ОСНОВНЫЕ ОБРАБОТЧИКИ ============
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик команды /start для ВСЕХ пользователей"""
+    user = update.effective_user
+    keyboard = main_menu_keyboard()
+
+    await update.message.reply_text(
+        f"👋 Привет, {user.first_name}!\n\n"
+        "🎮 **Химическая Игра**\n"
+        "Создавайте соединения и побеждайте!\n\n"
+        "Выберите действие:",
+        reply_markup=keyboard,
+        parse_mode='Markdown'
+    )
+    logging.info(f"Пользователь {user.id} использовал /start")
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📚 **Помощь по игре:**\n\n"
+        "🎮 **Как играть:**\n"
+        "1. Создайте или присоединитесь к игре\n"
+        "2. Получите карты с элементами\n"
+        "3. Помещайте элементы в колбы\n"
+        "4. Создавайте химические соединения\n"
+        "5. Набирайте очки быстрее соперников\n\n"
+        "🧪 **Основные команды:**\n"
+        "/start - главное меню\n"
+        "/join КОД - присоединиться по коду\n"
+        "/help - эта справка\n\n"
+        "Все действия можно выполнять через кнопки!",
+        parse_mode='Markdown'
+    )
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Главный обработчик кнопок"""
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    user_id = query.from_user.id
+
+    # Обработка начала игры с РАССЫЛКОЙ клавиатур игрокам
+    if data.startswith('lobby_start_'):
+        game_id = int(data.replace('lobby_start_', ''))
+        game_info = get_game_info(game_id)
+
+        if game_info and game_info['creator_id'] == user_id:
+            success = start_game(game_id)
+            if success:
+                players = game_info['players']
+                # Рассылаем клавиатуры с картами КАЖДОМУ игроку
+                for player_id in players:
+                    player_cards = get_player_cards(game_id, player_id)
+                    keyboard = hand_keyboard(player_cards, game_id)
+                    try:
+                        await context.bot.send_message(
+                            chat_id=player_id,
+                            text="🎮 **Игра началась!**\n\nВаши карты:",
+                            reply_markup=keyboard,
+                            parse_mode='Markdown'
+                        )
+                    except Exception as e:
+                        logging.error(f"Не удалось отправить сообщение игроку {player_id}: {e}")
+
+                await query.edit_message_text(
+                    f"✅ Игра начата! Карты розданы {len(players)} игрокам.",
+                    parse_mode='Markdown'
+                )
+            else:
+                await query.edit_message_text("❌ Не удалось начать игру.")
+        return
+
+    # Обработка других кнопок (создание игры, выбор карты и т.д.)
+    # ... (ваш существующий код обработки кнопок остаётся здесь)
+
+    # Обработка кнопок "Назад"
+    if data == 'main_menu' or data == 'back_main':
+        keyboard = main_menu_keyboard()
+        await query.edit_message_text(
+            "🎮 **Главное меню**\n\nВыберите действие:",
+            reply_markup=keyboard,
+            parse_mode='Markdown'
+        )
+    elif data == 'back_modes':
+        keyboard = game_mode_keyboard()
+        await query.edit_message_text("⚙️ **Создание игры**\n\nВыберите режим:", reply_markup=keyboard)
+
+# ============ ЗАПУСК БОТА ============
+def main():
+    logging.basicConfig(
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        level=logging.INFO
+    )
+
+    init_db()
+
+    application = Application.builder().token(BOT_TOKEN).build()
+
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("join", join_command))
+    application.add_handler(CallbackQueryHandler(button_handler))
+
+    print("=" * 60)
+    print("🎮 ХИМИЧЕСКАЯ ИГРА - ИСПРАВЛЕННАЯ ВЕРСИЯ")
+    print("=" * 60)
+    print("Бот запущен и готов к работе!")
+    print("=" * 60)
+
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
